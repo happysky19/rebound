@@ -15,7 +15,8 @@
  * to a function that describes the radiation forces and
  * non-gravitational perturbations of Dimorphos and Didymos.
  *
- * The output is custom too, as given in the function  `heartbeat`.
+ * The dust is massless: the bodies are integrated first and tabulated,
+ * then each dust particle is integrated separately.
  * 
  * Written by Yun Zhang (2023 May)
  */
@@ -61,6 +62,10 @@ double vectorNorm(Vector3 v) {
 void transform(ReadParticle *p);
 void force_radiation(struct reb_simulation* r);
 void heartbeat(struct reb_simulation* r);
+void reb_simulation_move_to_DSB(struct reb_simulation* const r);
+void build_table(struct reb_simulation* r);
+void table_at(const double t, struct reb_particle* body);
+int compare_t_hit(const void* a, const void* b);
 
 // Declare input variable (no const!)
 int num_threads = 8;
@@ -121,11 +126,20 @@ static const double output_days[] = {0.0, 0.34, 0.74, 1.14, 1.74, 2.15, 3.72, 4.
 static const int num_outputs = NUM_OUTPUTS;
 static double output_sec[NUM_OUTPUTS];
 static const int max_index = num_outputs - 1;
-static int output_i = 0;
-static double next_output_t = 0.;
 
-// parameter tracking minimum dt within output interval
-double dt_minimum = 1.e15;
+// position, velocity and acceleration of Didymos, Dimorphos and the Sun relative to the DSB, every DT_TABLE seconds
+#define DT_TABLE 600.0
+static double* table;
+static struct reb_particle bodies_out[NUM_OUTPUTS][N_NON_DUST];  // bodies at the output times
+
+const double eta = 0.05;  // dust timestep <= eta*sqrt(d^3/(G m)) at distance d from a body of mass m
+
+struct dust {
+	unsigned int hash;
+	int flag;       // 1: Didymos, 2: Dimorphos
+	double t_hit;
+	int n_out;      // number of outputs written
+};
 
 int main(int argc, char* argv[]){
   /* Convert all output_days to seconds */
@@ -133,7 +147,6 @@ int main(int argc, char* argv[]){
 		output_sec[i] = output_days[i] * 86400.0;
 	}
 	tmax = output_sec[max_index];
-	next_output_t = output_sec[0];
 
 	/* Parse command-line arguments */
 	for (int i = 1; i < argc; i++) {
@@ -176,8 +189,6 @@ int main(int argc, char* argv[]){
 	}
 	r->dt                  = 1e1;    // Initial timestep, s
 	r->N_active            = N_GRAVITY_SOURCES; // Didymos, Dimorphos, and the Sun generate gravity
-	r->additional_forces   = force_radiation;
-	r->heartbeat           = heartbeat;
 	r->G                   = G_const;
 	
 	reb_simulation_configure_box(r,sep_system*5.,1,1,1);    
@@ -238,6 +249,12 @@ int main(int argc, char* argv[]){
 		reb_simulation_error(r, "Unexpected number of non-dust bodies.");
 		return 1;
 	}
+	reb_simulation_move_to_DSB(r);
+	Didymos = r->particles[IDX_DIDYMOS];
+	Dimorphos = r->particles[IDX_DIMORPHOS];
+	omp_set_num_threads(1);  // REBOUND's parallel loops are far slower than serial for four bodies
+	build_table(r);
+	omp_set_num_threads(num_threads);
 
 	unsigned int N_scanned = 0;   // record how many particles scanned in the input particle file
 	unsigned int N_didy = 0;      // record initial # of particles within radius of Didymos
@@ -323,12 +340,77 @@ int main(int argc, char* argv[]){
 	system("rm -v particles.txt");
 	system("rm -v collide.txt");
 
-	reb_simulation_save_to_file_interval(r, "archive.bin", 864000.); // save for restart. 10 days between snapshots
-//	reb_simulation_integrate(r, tmax);
-	for (int i = 0; i < num_outputs; i++) {
-		reb_simulation_integrate(r, output_sec[i]);
+	// integrate the dust particles one by one
+	const int n = r->N - N_NON_DUST;
+	const struct reb_particle* dust0 = r->particles + N_NON_DUST;
+	double* out = malloc((size_t)n*num_outputs*6*sizeof(double));
+	struct dust* d = calloc(n, sizeof(struct dust));
+#pragma omp parallel
+	{
+		struct reb_simulation* s = reb_simulation_create();
+		s->G                 = G_const;
+		s->gravity           = REB_GRAVITY_NONE;
+		s->additional_forces = force_radiation;
+		s->heartbeat         = heartbeat;
+		s->ri_ias15.min_dt   = 1e-6;  // s; at the shadow edges IAS15 would otherwise shrink dt without end
+#pragma omp for schedule(dynamic)
+		for (int g=0; g<n; g++){
+			reb_simulation_remove_all_particles(s);
+			reb_integrator_ias15_reset(s);
+			reb_simulation_add(s, dust0[g]);
+			s->t      = 0.0;
+			s->dt     = 1e1;
+			s->extras = &d[g];
+			d[g].hash = dust0[g].hash;
+			for (int i=0; i<num_outputs; i++){
+				reb_simulation_integrate(s, output_sec[i]);
+				if (d[g].flag) break;
+				const struct reb_particle p = s->particles[0];
+				double* o = out + ((size_t)g*num_outputs + i)*6;
+				o[0] = p.x;
+				o[1] = p.y;
+				o[2] = p.z;
+				o[3] = p.vx;
+				o[4] = p.vy;
+				o[5] = p.vz;
+				d[g].n_out++;
+			}
+		}
+		reb_simulation_free(s);
 	}
-	fprintf(stdout, "\n");
+
+	// output particle position and velocity
+	FILE* fp = fopen("particles.txt","wb");
+	for (int i=0; i<num_outputs; i++){
+		int N = N_NON_DUST;
+		for (int g=0; g<n; g++) N += d[g].n_out > i;
+		fwrite( &(N), sizeof(int), 1, fp);
+		fwrite( &(output_sec[i]), sizeof(double), 1, fp);
+		for (int b=0; b<N_NON_DUST; b++){
+			const struct reb_particle p = bodies_out[i][b];
+			const double x[8] = {p.hash, p.x, p.y, p.z, p.vx, p.vy, p.vz, p.r};
+			fwrite(x, sizeof(double), 8, fp);
+		}
+		for (int g=0; g<n; g++){
+			if (d[g].n_out <= i) continue;
+			const double* o = out + ((size_t)g*num_outputs + i)*6;
+			const double x[8] = {dust0[g].hash, o[0], o[1], o[2], o[3], o[4], o[5], dust0[g].r};
+			fwrite(x, sizeof(double), 8, fp);
+		}
+	}
+	fclose(fp);
+
+	// record collided particles, sorted by time
+	int n_hit = 0;
+	for (int g=0; g<n; g++) if (d[g].flag) d[n_hit++] = d[g];
+	qsort(d, n_hit, sizeof(struct dust), compare_t_hit);
+	FILE* f_c = fopen("collide.txt","wb");
+	for (int k=0; k<n_hit; k++){
+		fwrite( &(d[k].flag), sizeof(int), 1, f_c );
+		fwrite( &(d[k].hash), sizeof(int), 1, f_c );
+		fwrite( &(d[k].t_hit), sizeof(double), 1, f_c );
+	}
+	fclose(f_c);
 }
 
 void transform(ReadParticle *p) {
@@ -363,9 +445,11 @@ void force_radiation(struct reb_simulation* r){
 	double SRP_coe = Q_pr * Fsun/c * 3.0/4.0/rho_dust;
 
 	struct reb_particle* particles = r->particles;
-	const struct reb_particle Didymos = particles[IDX_DIDYMOS];
-	const struct reb_particle Dimorphos = particles[IDX_DIMORPHOS];
-	const struct reb_particle star = particles[IDX_SUN];            // cache
+	struct reb_particle body[N_GRAVITY_SOURCES];
+	table_at(r->t, body);
+	const struct reb_particle Didymos = body[IDX_DIDYMOS];
+	const struct reb_particle Dimorphos = body[IDX_DIMORPHOS];
+	const struct reb_particle star = body[IDX_SUN];            // cache
 	const int N = r->N;
 	
 	double pr;
@@ -377,6 +461,7 @@ void force_radiation(struct reb_simulation* r){
 	prx_didy_star *= pr;
 	pry_didy_star *= pr;
 	prz_didy_star *= pr;
+	const double a_didy_star = r->G*star.m*pr*pr;
 	
 	// Sun-Dimorphos vector
 	double prx_dimor_star = Dimorphos.x-star.x;
@@ -386,10 +471,16 @@ void force_radiation(struct reb_simulation* r){
 	prx_dimor_star *= pr;
 	pry_dimor_star *= pr;
 	prz_dimor_star *= pr;
+	const double a_dimor_star = r->G*star.m*pr*pr;
+
+	// acceleration of the DSB by the Sun
+	const double w = Didymos.m/(Didymos.m+Dimorphos.m);
+	const double ax_DSB = -w*a_didy_star*prx_didy_star - (1.-w)*a_dimor_star*prx_dimor_star;
+	const double ay_DSB = -w*a_didy_star*pry_didy_star - (1.-w)*a_dimor_star*pry_dimor_star;
+	const double az_DSB = -w*a_didy_star*prz_didy_star - (1.-w)*a_dimor_star*prz_dimor_star;
 	
 	
-#pragma omp parallel for
-	for (int i=IDX_FIRST_DUST;i<N;i++){ // Only dust particles feel radiation forces
+	for (int i=0;i<N;i++){
 
 		const struct reb_particle p = particles[i]; // cache
 		
@@ -435,7 +526,7 @@ void force_radiation(struct reb_simulation* r){
 			//const double prvy = p.vy-star.vy;
 			//const double prvz = p.vz-star.vz;
 			//const double rdot = (prvx*prx_star + prvy*pry_star + prvz*prz_star)/pr;     // radial velocity relative to star
-			dfactor = SRP_coe/p.r * pow(AU/pr_particle,2.0);
+			dfactor = SRP_coe/p.r * (AU/pr_particle)*(AU/pr_particle);
 
 			// Equation (5) of Burns, Lamy, Soter (1979)
 			//particles[i].ax += dfactor*((1.-rdot/c)*prx_star/pr - prvx/c);
@@ -448,17 +539,34 @@ void force_radiation(struct reb_simulation* r){
 		
 		// J2 of Didymos
 		pr_particle = prx_didy*prx_didy + pry_didy*pry_didy + prz_didy*prz_didy;
-		dfactor  = -3.0*r->G*J2_didy*Didymos.m*Didymos.r*Didymos.r/2./pow(pr_particle,3.5);
+		dfactor  = -3.0*r->G*J2_didy*Didymos.m*Didymos.r*Didymos.r/2./(pr_particle*pr_particle*pr_particle*sqrt(pr_particle));
 		particles[i].ax += dfactor*prx_didy*(prx_didy*prx_didy + pry_didy*pry_didy - 4.*prz_didy*prz_didy);
 		particles[i].ay += dfactor*pry_didy*(prx_didy*prx_didy + pry_didy*pry_didy - 4.*prz_didy*prz_didy);
 		particles[i].az += dfactor*prz_didy*(3.*(prx_didy*prx_didy + pry_didy*pry_didy) - 2.*prz_didy*prz_didy);
 		
 		// J2 of Dimorphos
 		pr_particle = prx_dimor*prx_dimor + pry_dimor*pry_dimor + prz_dimor*prz_dimor;
-		dfactor  = -3.0*r->G*J2_dimor*Dimorphos.m*Dimorphos.r*Dimorphos.r/2./pow(pr_particle,3.5);
+		dfactor  = -3.0*r->G*J2_dimor*Dimorphos.m*Dimorphos.r*Dimorphos.r/2./(pr_particle*pr_particle*pr_particle*sqrt(pr_particle));
 		particles[i].ax += dfactor*prx_dimor*(prx_dimor*prx_dimor + pry_dimor*pry_dimor - 4.*prz_dimor*prz_dimor);
 		particles[i].ay += dfactor*pry_dimor*(prx_dimor*prx_dimor + pry_dimor*pry_dimor - 4.*prz_dimor*prz_dimor);
 		particles[i].az += dfactor*prz_dimor*(3.*(prx_dimor*prx_dimor + pry_dimor*pry_dimor) - 2.*prz_dimor*prz_dimor);
+
+		// gravity of the Sun, Didymos and Dimorphos, in the frame of the DSB
+		pr_particle = prx_star*prx_star + pry_star*pry_star + prz_star*prz_star;
+		dfactor  = -r->G*star.m/(pr_particle*sqrt(pr_particle));
+		particles[i].ax += dfactor*prx_star - ax_DSB;
+		particles[i].ay += dfactor*pry_star - ay_DSB;
+		particles[i].az += dfactor*prz_star - az_DSB;
+		pr_particle = prx_didy*prx_didy + pry_didy*pry_didy + prz_didy*prz_didy;
+		dfactor  = -r->G*Didymos.m/(pr_particle*sqrt(pr_particle));
+		particles[i].ax += dfactor*prx_didy;
+		particles[i].ay += dfactor*pry_didy;
+		particles[i].az += dfactor*prz_didy;
+		pr_particle = prx_dimor*prx_dimor + pry_dimor*pry_dimor + prz_dimor*prz_dimor;
+		dfactor  = -r->G*Dimorphos.m/(pr_particle*sqrt(pr_particle));
+		particles[i].ax += dfactor*prx_dimor;
+		particles[i].ay += dfactor*pry_dimor;
+		particles[i].az += dfactor*prz_dimor;
 	}
 }
 
@@ -507,171 +615,85 @@ void reb_simulation_move_to_DSB(struct reb_simulation* const r){
 
 
 void heartbeat(struct reb_simulation* r){
-//----------------track minimum dt--------------------
-	if (r->dt < dt_minimum){
-		dt_minimum = r->dt;
+	struct dust* d = r->extras;
+	struct reb_particle body[N_GRAVITY_SOURCES];
+	table_at(r->t, body);
+	const struct reb_particle Didymos = body[IDX_DIDYMOS];
+	const struct reb_particle Dimorphos = body[IDX_DIMORPHOS];
+	const struct reb_particle p = r->particles[0];
+
+	const double dDisSQ_Didy  = pow(p.x-Didymos.x,2) + pow(p.y-Didymos.y,2) + pow(p.z-Didymos.z,2);
+	const double dDisSQ_Dimor = pow(p.x-Dimorphos.x,2) + pow(p.y-Dimorphos.y,2) + pow(p.z-Dimorphos.z,2);
+
+//----------------stop collided particles-----------------
+	if (dDisSQ_Didy < Rsq_didy)
+		d->flag = 1; // collide with Didymos
+	else if (dDisSQ_Dimor < Rsq_dimor)
+		d->flag = 2; // collide with Dimorphos
+	if (d->flag) {
+		d->t_hit = r->t;
+		r->status = REB_STATUS_USER;
+		return;
 	}
-	
-//----------------output dt history------------------
-	if(reb_simulation_output_check(r, 60.0)){
-		int N_tot = r->N;
 
-		// Open file in append mode
-		char filename[20] = "dt_history.csv";
-		FILE* f_dt = fopen(filename, "a");
-		if (f_dt == NULL) {
-			char error_msg[50];
-			sprintf(error_msg, "Could not open file: %s", filename);
-			reb_simulation_error(r, error_msg);
-			return;
+//----------------limit the timestep near the bodies------
+	const double dt_didy  = eta*sqrt(dDisSQ_Didy*sqrt(dDisSQ_Didy)/(r->G*Didymos.m));
+	const double dt_dimor = eta*sqrt(dDisSQ_Dimor*sqrt(dDisSQ_Dimor)/(r->G*Dimorphos.m));
+	if (r->dt > dt_didy) r->dt = dt_didy;
+	if (r->dt > dt_dimor) r->dt = dt_dimor;
+}
+
+// integrate the bodies and fill the table
+void build_table(struct reb_simulation* r){
+	const long n_rows = (long)(tmax/DT_TABLE) + 2;
+	table = malloc(n_rows*N_GRAVITY_SOURCES*9*sizeof(double));
+	int i = 0;
+	for (long k=0; k<n_rows; k++){
+		for (; i<num_outputs && output_sec[i]<=k*DT_TABLE; i++){
+			reb_simulation_integrate(r, output_sec[i]);
+			reb_simulation_move_to_DSB(r);
+			memcpy(bodies_out[i], r->particles, sizeof(bodies_out[i]));
 		}
-
-		// If file is empty, print header
-		static int header_written = 0;
-		if (!header_written){
-			fprintf(f_dt, "N_tot, t, dt, dt_minimum, t/tmax%%\n");
-			header_written = 1;
-		}
-
-		// Write values
-		fprintf(f_dt, "%-10d %-15.6f %-15.6f %-15.6f %-8.4f\n", N_tot, r->t, r->dt, dt_minimum, r->t/tmax*100.0);
-
-		fclose(f_dt);
-		
-		// reset dt_minimum
-		dt_minimum = 1.e15;
-	}
-	
-//----------------remove collided particles-----------------
-	if(reb_simulation_output_check(r, 60.0)){  
-		// In reality, dt is larger than 60 s. This chunk of code is executed every time steps
-
-		struct reb_particle* particles = r->particles;
-		const struct reb_particle Didymos = particles[IDX_DIDYMOS];
-		const struct reb_particle Dimorphos = particles[IDX_DIMORPHOS];
-		
-		double dDisSQ_Didy, dDisSQ_Dimor;
-		unsigned int flag_remove;
-		
-		// delete and record collided particles
-		FILE* f_c = fopen("collide.txt","ab+");
-		if ( f_c == NULL){
-			reb_simulation_error(r, "Can not open file: collide.txt.");
-			return;
-		}
-
-		int i = IDX_FIRST_DUST;
-		while (i < r->N) {
-
-			const struct reb_particle p = r->particles[i];       // cache
-			
-			dDisSQ_Didy  = pow(p.x-Didymos.x,2) + pow(p.y-Didymos.y,2) + pow(p.z-Didymos.z,2);
-			dDisSQ_Dimor = pow(p.x-Dimorphos.x,2) + pow(p.y-Dimorphos.y,2) + pow(p.z-Dimorphos.z,2);
-			
-			flag_remove = 0;
-			if (dDisSQ_Didy < Rsq_didy)
-				flag_remove = 1; // collide with Didymos
-			else if (dDisSQ_Dimor < Rsq_dimor)
-				flag_remove = 2; // collide with Dimorphos
-			else if ( dDisSQ_Didy > Rsq_hill )
-				flag_remove = 3; // escaped particles
-					
-			if ((flag_remove == 1) || (flag_remove == 2)) {
-				fwrite( &(flag_remove), sizeof(int), 1, f_c );
-				fwrite( &(p.hash), sizeof(int), 1, f_c );
-				fwrite( &(r->t), sizeof(double), 1, f_c );
-				reb_simulation_remove_particle( r, i, 1 );
-				// Check the particle shifted into index i next.
-			} else {
-				i++;
-			}
-		}
-		fclose(f_c);
-		
+		reb_simulation_integrate(r, k*DT_TABLE);
 		reb_simulation_move_to_DSB(r);
-		//reb_simulation_move_to_hel(r);
-		//reb_move_to_Didymos(r);
+		reb_simulation_update_acceleration(r);
+		const struct reb_particle* p = r->particles;
+		const double w = p[IDX_DIDYMOS].m/(p[IDX_DIDYMOS].m+p[IDX_DIMORPHOS].m);
+		const double ax_DSB = w*p[IDX_DIDYMOS].ax + (1.-w)*p[IDX_DIMORPHOS].ax;
+		const double ay_DSB = w*p[IDX_DIDYMOS].ay + (1.-w)*p[IDX_DIMORPHOS].ay;
+		const double az_DSB = w*p[IDX_DIDYMOS].az + (1.-w)*p[IDX_DIMORPHOS].az;
+		for (int b=0; b<N_GRAVITY_SOURCES; b++){
+			const double row[9] = {p[b].x, p[b].y, p[b].z, p[b].vx, p[b].vy, p[b].vz, p[b].ax-ax_DSB, p[b].ay-ay_DSB, p[b].az-az_DSB};
+			memcpy(table + (k*N_GRAVITY_SOURCES + b)*9, row, sizeof(row));
+		}
 	}
+}
 
-//----------------output all particles---------------------
-//	if(reb_simulation_output_check(r, next_output_t)){
-	if (output_i <= max_index && r->t >= output_sec[output_i] - 1e-6) {
-		reb_simulation_move_to_DSB(r);
-		reb_simulation_output_timing(r, tmax);
-		printf("\n");
-
-		struct reb_particle* particles = r->particles;
-		const int N = r->N;
-		double di;
-
-		// output particle position and velocity
-		FILE* fp = fopen("particles.txt","ab+");
-		if ( fp == NULL){
-			reb_simulation_error(r, "Can not open file: particles.txt.");
-			return;
-		}
-		
-		fwrite( &(N), sizeof(int), 1, fp);
-		fwrite( &(r->t), sizeof(double), 1, fp);
-		for ( int i=0; i<N; i++ ) {
-			const struct reb_particle p = particles[i];
-			di = (double)p.hash;
-			fwrite( &(di), sizeof(double), 1, fp);
-			fwrite( &(p.x), sizeof(double), 1, fp);
-			fwrite( &(p.y), sizeof(double), 1, fp);
-			fwrite( &(p.z), sizeof(double), 1, fp);
-			fwrite( &(p.vx), sizeof(double), 1, fp);
-			fwrite( &(p.vy), sizeof(double), 1, fp);
-			fwrite( &(p.vz), sizeof(double), 1, fp);
-			fwrite( &(p.r), sizeof(double), 1, fp);
-		}
-		fclose(fp);
-
-		// update next output timing
-		output_i++;
-		if (output_i <= max_index) {
-			next_output_t = output_sec[output_i];
-		}
- }
-    
-//----------------output orbital parameters--------------------
-//particles orbits relative to barycenter of binary system
-	if(reb_simulation_output_check(r, 4320000.0)){
-		struct reb_particle* particles = r->particles;
-		const struct reb_particle Didymos = particles[IDX_DIDYMOS];
-		const struct reb_particle Dimorphos = particles[IDX_DIMORPHOS];
-		const int N = r->N;
-		struct reb_orbit orbit;
-
-		// open a file recording particles' orbital elements
-		char filename[20];
-		sprintf(filename, "a_e_t%d.csv", (int)r->t);
-		FILE *f_ae = fopen(filename, "w");
-		if (f_ae == NULL) {
-			char error_msg[50];
-			sprintf(error_msg, "Could not open file: %s", filename);
-			reb_simulation_error(r, error_msg);
-			return;
-		}
-		fprintf(f_ae, "ID,a_p,e_p,x,y,z,vx,vy,vz\n");
-
-		// create a virtual body representing the com of Didymos and Dimorphos system
-		struct reb_particle virtual_com;
-		virtual_com.m = Didymos.m + Dimorphos.m;
-		virtual_com.x = 0.;
-		virtual_com.y = 0.;
-		virtual_com.z = 0.;
-		virtual_com.vx = 0.;
-		virtual_com.vy = 0.;
-		virtual_com.vz = 0.;
-
-		for ( int i=0;i<N;i++ ) { 
-			const struct reb_particle p = particles[i];
-			orbit = reb_orbit_from_particle(r->G, p, virtual_com);
-			fprintf(f_ae, "%d,%f,%f,%f,%f,%f,%f,%f,%f\n", p.hash, orbit.a, orbit.e, p.x, p.y, p.z, p.vx, p.vy, p.vz);
-			//a and e may not be correct for Didy and Dimor
-		}
-			
-		fclose(f_ae);
+// Didymos, Dimorphos and the Sun at time t, by quintic Hermite interpolation of the table
+void table_at(const double t, struct reb_particle* body){
+	const long k = (long)(t/DT_TABLE);
+	const double u = t/DT_TABLE - k;
+	const double u3 = u*u*u;
+	const double u4 = u3*u;
+	const double u5 = u4*u;
+	const double h0 = 1. - 10.*u3 + 15.*u4 - 6.*u5;
+	const double h1 = (u - 6.*u3 + 8.*u4 - 3.*u5)*DT_TABLE;
+	const double h2 = (0.5*u*u - 1.5*u3 + 1.5*u4 - 0.5*u5)*DT_TABLE*DT_TABLE;
+	const double h3 = 10.*u3 - 15.*u4 + 6.*u5;
+	const double h4 = (-4.*u3 + 7.*u4 - 3.*u5)*DT_TABLE;
+	const double h5 = (0.5*u3 - u4 + 0.5*u5)*DT_TABLE*DT_TABLE;
+	for (int b=0; b<N_GRAVITY_SOURCES; b++){
+		const double* A = table + (k*N_GRAVITY_SOURCES + b)*9;
+		const double* B = A + N_GRAVITY_SOURCES*9;
+		body[b] = bodies_out[0][b];
+		body[b].x = h0*A[0] + h1*A[3] + h2*A[6] + h3*B[0] + h4*B[3] + h5*B[6];
+		body[b].y = h0*A[1] + h1*A[4] + h2*A[7] + h3*B[1] + h4*B[4] + h5*B[7];
+		body[b].z = h0*A[2] + h1*A[5] + h2*A[8] + h3*B[2] + h4*B[5] + h5*B[8];
 	}
+}
+
+int compare_t_hit(const void* a, const void* b){
+	const double ta = ((const struct dust*)a)->t_hit;
+	const double tb = ((const struct dust*)b)->t_hit;
+	return (ta > tb) - (ta < tb);
 }
