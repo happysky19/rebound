@@ -448,14 +448,14 @@ void force_radiation(struct reb_simulation* r){
 		
 		// J2 of Didymos
 		pr_particle = prx_didy*prx_didy + pry_didy*pry_didy + prz_didy*prz_didy;
-		dfactor  = 3.0*r->G*J2_didy*Didymos.m*Didymos.r*Didymos.r/2./pow(pr_particle,3.5);
+		dfactor  = -3.0*r->G*J2_didy*Didymos.m*Didymos.r*Didymos.r/2./pow(pr_particle,3.5);
 		particles[i].ax += dfactor*prx_didy*(prx_didy*prx_didy + pry_didy*pry_didy - 4.*prz_didy*prz_didy);
 		particles[i].ay += dfactor*pry_didy*(prx_didy*prx_didy + pry_didy*pry_didy - 4.*prz_didy*prz_didy);
 		particles[i].az += dfactor*prz_didy*(3.*(prx_didy*prx_didy + pry_didy*pry_didy) - 2.*prz_didy*prz_didy);
 		
 		// J2 of Dimorphos
 		pr_particle = prx_dimor*prx_dimor + pry_dimor*pry_dimor + prz_dimor*prz_dimor;
-		dfactor  = 3.0*r->G*J2_dimor*Dimorphos.m*Dimorphos.r*Dimorphos.r/2./pow(pr_particle,3.5);
+		dfactor  = -3.0*r->G*J2_dimor*Dimorphos.m*Dimorphos.r*Dimorphos.r/2./pow(pr_particle,3.5);
 		particles[i].ax += dfactor*prx_dimor*(prx_dimor*prx_dimor + pry_dimor*pry_dimor - 4.*prz_dimor*prz_dimor);
 		particles[i].ay += dfactor*pry_dimor*(prx_dimor*prx_dimor + pry_dimor*pry_dimor - 4.*prz_dimor*prz_dimor);
 		particles[i].az += dfactor*prz_dimor*(3.*(prx_dimor*prx_dimor + pry_dimor*pry_dimor) - 2.*prz_dimor*prz_dimor);
