@@ -91,7 +91,7 @@ const double Rsq_hill = 70500.0*70500.0;  // twice Hill radius of D-D system, m
 
 // J2
 const double J2_didy = 0.0956324486828653;  // J2 of Didymos  check and adjust
-const double J2_dimor = 0.113929814552540;  // J2 of Dimorphos
+const double J2_dimor = 0.113929814552540 * (175.0/150.0)*(175.0/150.0);  // J2 of Dimorphos; 0.1139 is for a radius of 175/2 m
 
 // SRP
 const double c = 2.99792458e8;         // speed of light.
