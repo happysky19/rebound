@@ -61,6 +61,7 @@ double vectorNorm(Vector3 v) {
 // Other function declarations
 void transform(ReadParticle *p);
 void force_radiation(struct reb_simulation* r);
+void force_J2(struct reb_simulation* r);
 void heartbeat(struct reb_simulation* r);
 void reb_simulation_move_to_DSB(struct reb_simulation* const r);
 void build_table(struct reb_simulation* r);
@@ -80,10 +81,11 @@ const double G_const = 6.6743e-11; //  m^3 / kg s^2
 const double AU = 1.495978707e11;
 const double mass_star = 1.9884e30;
 const double radius_star = 6.957e8;
-const double mass_system = 5.5e11; // kg
-const double sep_system = 1170.0; // seperation m
-const double vol_didy = 0.2295409644951028;  // km^3
-const double vol_dimor = 0.001830603200702610;
+const double mass_system = 5.2265e11; // kg
+const double mass_dimor = 4.4656e9;
+const double sep_system = 1183.50; // seperation at the impact, m
+const double vt_system = 0.170618; // transverse relative speed after the impact, m/s
+const double vr_system = 3.501e-4; // radial relative speed after the impact, m/s
 const double rho_dust = 3000; // dust particle density, kg/m^3
 const double Rsq_didy = 850.0/2.0 * 850.0/2.0;
 const double Rsq_dimor = 150.0/2.0 * 150.0/2.0;
@@ -190,21 +192,21 @@ int main(int argc, char* argv[]){
 	r->dt                  = 1e1;    // Initial timestep, s
 	r->N_active            = N_GRAVITY_SOURCES; // Didymos, Dimorphos, and the Sun generate gravity
 	r->G                   = G_const;
+	r->additional_forces   = force_J2;
 	
 	reb_simulation_configure_box(r,sep_system*5.,1,1,1);    
 
 	// Didymos
-	double mass_didy = mass_system*vol_didy/(vol_didy+vol_dimor);
-	double mass_dimor = mass_system*vol_dimor/(vol_didy+vol_dimor);
+	double mass_didy = mass_system - mass_dimor;
 	struct reb_particle Didymos = {0};
-	double r_didy_com = -vol_dimor*sep_system/(vol_didy+vol_dimor); // distance of Didymos to center of mass of the system
-	double v_didy_com = sqrt(-r->G*mass_dimor/pow(sep_system,2.0)*r_didy_com);
+	double r_didy_com = -mass_dimor*sep_system/mass_system; // distance of Didymos to center of mass of the system
+	double v_didy_com = -vt_system*r_didy_com/sep_system;
 	Didymos.m    = mass_didy;
 	Didymos.r    = 850.0/2.0;
 	Didymos.x    = r_didy_com;
 	Didymos.y    = 0.0;
 	Didymos.z    = 0.0;
-	Didymos.vx   =              T11 * v_DSB_t0.x + T12 * v_DSB_t0.y + T13 * v_DSB_t0.z;
+	Didymos.vx   = vr_system*r_didy_com/sep_system + T11 * v_DSB_t0.x + T12 * v_DSB_t0.y + T13 * v_DSB_t0.z;
 	Didymos.vy   = v_didy_com + T21 * v_DSB_t0.x + T22 * v_DSB_t0.y + T23 * v_DSB_t0.z;
 	Didymos.vz   =              T31 * v_DSB_t0.x + T32 * v_DSB_t0.y + T33 * v_DSB_t0.z;
 	Didymos.hash = IDX_DIDYMOS + 1;
@@ -212,14 +214,14 @@ int main(int argc, char* argv[]){
     
 	// Dimorphos
 	struct reb_particle Dimorphos = {0};
-	double r_dimor_com = vol_didy*sep_system/(vol_didy+vol_dimor);
-	double v_dimor_com = -sqrt(r->G*mass_didy/pow(sep_system,2.0)*r_dimor_com);
+	double r_dimor_com = mass_didy*sep_system/mass_system;
+	double v_dimor_com = -vt_system*r_dimor_com/sep_system;
 	Dimorphos.m    = mass_dimor;
 	Dimorphos.r    = 150.0/2.0;
 	Dimorphos.x    = r_dimor_com;
 	Dimorphos.y    = 0.0;
 	Dimorphos.z    = 0.0;
-	Dimorphos.vx   =               T11 * v_DSB_t0.x + T12 * v_DSB_t0.y + T13 * v_DSB_t0.z;
+	Dimorphos.vx   = vr_system*r_dimor_com/sep_system + T11 * v_DSB_t0.x + T12 * v_DSB_t0.y + T13 * v_DSB_t0.z;
 	Dimorphos.vy   = v_dimor_com + T21 * v_DSB_t0.x + T22 * v_DSB_t0.y + T23 * v_DSB_t0.z;
 	Dimorphos.vz   =               T31 * v_DSB_t0.x + T32 * v_DSB_t0.y + T33 * v_DSB_t0.z;
 	Dimorphos.hash = IDX_DIMORPHOS + 1;
@@ -570,6 +572,26 @@ void force_radiation(struct reb_simulation* r){
 	}
 }
 
+// J2 of Didymos on the mutual orbit
+void force_J2(struct reb_simulation* r){
+	struct reb_particle* particles = r->particles;
+	const struct reb_particle Didymos = particles[IDX_DIDYMOS];
+	const struct reb_particle Dimorphos = particles[IDX_DIMORPHOS];
+	const double prx = Dimorphos.x-Didymos.x;
+	const double pry = Dimorphos.y-Didymos.y;
+	const double prz = Dimorphos.z-Didymos.z;
+	const double pr = prx*prx + pry*pry + prz*prz;
+	const double dfactor = -3.0*r->G*J2_didy*Didymos.r*Didymos.r/2./(pr*pr*pr*sqrt(pr));
+	const double ax = dfactor*prx*(prx*prx + pry*pry - 4.*prz*prz);
+	const double ay = dfactor*pry*(prx*prx + pry*pry - 4.*prz*prz);
+	const double az = dfactor*prz*(3.*(prx*prx + pry*pry) - 2.*prz*prz);
+	particles[IDX_DIMORPHOS].ax += Didymos.m*ax;
+	particles[IDX_DIMORPHOS].ay += Didymos.m*ay;
+	particles[IDX_DIMORPHOS].az += Didymos.m*az;
+	particles[IDX_DIDYMOS].ax -= Dimorphos.m*ax;
+	particles[IDX_DIDYMOS].ay -= Dimorphos.m*ay;
+	particles[IDX_DIDYMOS].az -= Dimorphos.m*az;
+}
 
 void reb_move_to_Didymos(struct reb_simulation* const r){
 	const int N_real = r->N - r->N_var;
